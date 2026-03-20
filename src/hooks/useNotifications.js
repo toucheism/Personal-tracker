@@ -9,6 +9,26 @@ const NOTIFICATION_SCHEDULE = [
 
 const NOTIF_LOG_KEY = 'daily-tracker-notif-log';
 
+function getNotifLog() {
+  try {
+    return JSON.parse(localStorage.getItem(NOTIF_LOG_KEY) || '{}');
+  } catch {
+    return {};
+  }
+}
+
+function saveNotifLog(log) {
+  // Prune keys older than 7 days
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - 7);
+  Object.keys(log).forEach((k) => {
+    if (new Date(k.slice(0, 10)) < cutoff) delete log[k];
+  });
+  try {
+    localStorage.setItem(NOTIF_LOG_KEY, JSON.stringify(log));
+  } catch {}
+}
+
 export function useNotifications(habitCount) {
   const timersRef = useRef([]);
 
@@ -29,8 +49,8 @@ export function useNotifications(habitCount) {
     });
   };
 
-  const scheduleNotifications = () => {
-    // Clear existing timers
+  const scheduleNotifications = async () => {
+    // Clear existing in-tab timers
     timersRef.current.forEach(clearTimeout);
     timersRef.current = [];
 
@@ -38,13 +58,9 @@ export function useNotifications(habitCount) {
 
     const now = new Date();
     const todayKey = now.toISOString().slice(0, 10);
+    const notifLog = getNotifLog();
 
-    let notifLog = {};
-    try {
-      notifLog = JSON.parse(localStorage.getItem(NOTIF_LOG_KEY) || '{}');
-    } catch {
-      notifLog = {};
-    }
+    const pending = [];
 
     NOTIFICATION_SCHEDULE.forEach(({ hour, minute, label, message }) => {
       const target = new Date(now);
@@ -56,25 +72,40 @@ export function useNotifications(habitCount) {
       const ms = target.getTime() - now.getTime();
       if (ms < 0) return; // Already passed today
 
-      const timer = setTimeout(() => {
-        sendNotification('Daily Habit Tracker', message);
-        // Record that we sent it
-        try {
-          const current = JSON.parse(localStorage.getItem(NOTIF_LOG_KEY) || '{}');
-          current[logKey] = true;
-          // Prune old keys (keep last 7 days)
-          const cutoff = new Date();
-          cutoff.setDate(cutoff.getDate() - 7);
-          Object.keys(current).forEach((k) => {
-            const keyDate = k.slice(0, 10);
-            if (new Date(keyDate) < cutoff) delete current[k];
-          });
-          localStorage.setItem(NOTIF_LOG_KEY, JSON.stringify(current));
-        } catch {}
-      }, ms);
-
-      timersRef.current.push(timer);
+      pending.push({ ms, title: 'Daily Habit Tracker', body: message, logKey });
     });
+
+    // Try to delegate to the service worker (works even when tab is in background)
+    const swReg = navigator.serviceWorker?.controller
+      ? await navigator.serviceWorker.ready.catch(() => null)
+      : null;
+
+    if (swReg?.active) {
+      swReg.active.postMessage({
+        type: 'SCHEDULE_NOTIFICATIONS',
+        schedules: pending.map(({ ms, title, body }) => ({ ms, title, body })),
+      });
+      // Still record delivery via in-tab timers so we can mark the log
+      pending.forEach(({ ms, logKey }) => {
+        const id = setTimeout(() => {
+          const log = getNotifLog();
+          log[logKey] = true;
+          saveNotifLog(log);
+        }, ms);
+        timersRef.current.push(id);
+      });
+    } else {
+      // Fallback: fire notifications directly from the tab
+      pending.forEach(({ ms, title, body, logKey }) => {
+        const id = setTimeout(() => {
+          sendNotification(title, body);
+          const log = getNotifLog();
+          log[logKey] = true;
+          saveNotifLog(log);
+        }, ms);
+        timersRef.current.push(id);
+      });
+    }
   };
 
   useEffect(() => {
@@ -82,7 +113,7 @@ export function useNotifications(habitCount) {
     return () => timersRef.current.forEach(clearTimeout);
   }, [habitCount]);
 
-  // Reschedule at midnight for next day
+  // Reschedule at midnight for the next day
   useEffect(() => {
     const now = new Date();
     const midnight = new Date(now);
